@@ -43,6 +43,8 @@ const SPAWN_CWD = cwdOfSession(mainSessionId) || PROJECT_CWD;
 const MAIN_MODE = permissionModeOf(mainSessionId);
 // メインが確認なしで動いているなら、アプリも承認ボタンを挟まない
 const AUTO_RUN = MAIN_MODE === 'bypassPermissions';
+// メインで --add-dir していたディレクトリ。分身にも同じ範囲を読ませる
+const MAIN_ADD_DIRS = addedDirsOf(mainSessionId);
 
 function parseArgs(argv) {
   const out = {};
@@ -76,6 +78,31 @@ function permissionModeOf(id) {
     }
   } catch (_) {}
   return null;
+}
+
+// メインが追加で読めるようにしていたディレクトリ（--add-dir や /add-dir）を、セッションの記録から拾う。
+// 記録の中の additionalWorkingDirectories のうち、最後に出てきたものを使う
+function addedDirsOf(id) {
+  if (!id) return [];
+  const base = path.join(os.homedir(), '.claude', 'projects');
+  try {
+    for (const slug of fs.readdirSync(base)) {
+      const file = path.join(base, slug, id + '.jsonl');
+      if (!fs.existsSync(file)) continue;
+      let dirs = [];
+      const re = /"additionalWorkingDirectories":(\[[^\]]*\])/g;
+      const text = fs.readFileSync(file, 'utf8');
+      let m;
+      while ((m = re.exec(text))) {
+        try {
+          const arr = JSON.parse(m[1]);
+          if (Array.isArray(arr)) dirs = arr.map((d) => (typeof d === 'string' ? d : d && d.path)).filter(Boolean);
+        } catch (_) {}
+      }
+      return dirs.filter((d) => fs.existsSync(d));
+    }
+  } catch (_) {}
+  return [];
 }
 
 // セッションの記録の先頭には、そのセッションが動いていた cwd が入っている。それを拾う
@@ -194,7 +221,7 @@ function checkSql(raw) {
   return { sql };
 }
 
-function runClaude({ prompt, resume, fork, allowedTools, disallowedTools, appendSystem, matchMainMode }) {
+function runClaude({ prompt, resume, fork, allowedTools, disallowedTools, appendSystem }) {
   return new Promise((resolve) => {
     const cmd = ['-p', prompt, '--output-format', 'json'];
     if (resume) { cmd.push('--resume', resume); if (fork) cmd.push('--fork-session'); }
@@ -202,8 +229,10 @@ function runClaude({ prompt, resume, fork, allowedTools, disallowedTools, append
     if (allowedTools && allowedTools.length) cmd.push('--allowedTools', ...allowedTools);
     if (disallowedTools && disallowedTools.length) cmd.push('--disallowedTools', ...disallowedTools);
     cmd.push('--effort', FORK_EFFORT);
-    // メインが確認なしなら分身も合わせる。禁止したツールは、このモードでも使えないままになる
-    if (matchMainMode && AUTO_RUN) cmd.push('--permission-mode', 'bypassPermissions');
+    // 分身はメインと同じ権限で動かす（-p は確認を出せないので、合わせないと作業フォルダ外の読み取りなどが断られる）。
+    // 禁止したツール（disallowedTools）は、どのモードでも使えないままになる
+    if (MAIN_MODE) cmd.push('--permission-mode', MAIN_MODE);
+    if (MAIN_ADD_DIRS.length) cmd.push('--add-dir', ...MAIN_ADD_DIRS);
 
     // stdin を開けたままにすると claude が入力を3秒待つので、最初から閉じておく
     const child = spawn(CLAUDE_BIN, cmd, { cwd: SPAWN_CWD, env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -317,7 +346,6 @@ const server = http.createServer(async (req, res) => {
         appendSystem: SYSTEM_APPEND,
         // 実行の許可は、その人が普段 Claude Code に与えている設定に従う
         disallowedTools: RUN_DISALLOWED,
-        matchMainMode: true,
       });
       return send(res, 200, result);
     }

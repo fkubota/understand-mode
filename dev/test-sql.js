@@ -32,6 +32,7 @@ if (process.env.FAKE_CLAUDE_DUMP) {
     allowedTools: listAt('--allowedTools'),
     disallowedTools: listAt('--disallowedTools'),
     permissionMode: listAt('--permission-mode'),
+    addDir: listAt('--add-dir'),
     effort: listAt('--effort'),
     pgpassword: process.env.PGPASSWORD || null,
   }));
@@ -50,13 +51,13 @@ function ok(name, cond, detail) {
 }
 
 // 権限モードの確認用に、偽のセッション記録を ~/.claude/projects に置く（後で消す）
-function fakeSession(mode) {
+function fakeSession(mode, addDirs = []) {
   const slug = ROOT.replace(/[^A-Za-z0-9]/g, '-');
   const dir = path.join(os.homedir(), '.claude', 'projects', slug);
   fs.mkdirSync(dir, { recursive: true });
   const id = 'understand-test-' + mode;
   const file = path.join(dir, id + '.jsonl');
-  fs.writeFileSync(file, JSON.stringify({ cwd: ROOT, permissionMode: mode }) + '\n');
+  fs.writeFileSync(file, JSON.stringify({ cwd: ROOT, permissionMode: mode, additionalWorkingDirectories: addDirs }) + '\n');
   return { id, remove: () => { try { fs.rmSync(file, { force: true }); } catch (_) {} } };
 }
 
@@ -213,7 +214,22 @@ function rawRequest(s, host, body) {
     await post(s, '/api/runsql', { sessionId: 'x', sql: 'select 1' });
     let d = JSON.parse(fs.readFileSync(s.dump, 'utf8'));
     ok('分身にも同じモードを渡す', (d.permissionMode || []).includes('bypassPermissions'), JSON.stringify(d.permissionMode));
+    // 付箋の質問でも同じモードで動かす（-p は確認を出せないので、合わせないと作業フォルダ外を読めない）
+    fs.rmSync(s.dump, { force: true });
+    await post(s, '/api/ask', { action: 'question', anchor: 'x', question: 'y' });
+    d = JSON.parse(fs.readFileSync(s.dump, 'utf8'));
+    ok('質問のときも同じモードを渡す', (d.permissionMode || []).includes('bypassPermissions'), JSON.stringify(d.permissionMode));
+    ok('質問のときは同じモードでも Bash と編集を禁じたまま', ['Bash', 'Edit', 'Write'].every((t) => (d.disallowedTools || []).includes(t)), JSON.stringify(d.disallowedTools));
     s.stop(); bypass.remove();
+
+    // メインで --add-dir していたディレクトリは、分身にも渡す（存在しないものは捨てる）
+    const extra = fs.mkdtempSync(path.join(os.tmpdir(), 'understand-adddir-'));
+    const withDir = fakeSession('default', [extra, path.join(extra, 'no-such-dir')]);
+    s = await startServer(withDir.id);
+    await post(s, '/api/ask', { action: 'question', anchor: 'x', question: 'y' });
+    d = JSON.parse(fs.readFileSync(s.dump, 'utf8'));
+    ok('メインの追加ディレクトリを分身にも渡す', JSON.stringify(d.addDir) === JSON.stringify([extra]), JSON.stringify(d.addDir));
+    s.stop(); withDir.remove(); fs.rmSync(extra, { recursive: true, force: true });
 
     const normal = fakeSession('default');
     s = await startServer(normal.id);
@@ -221,7 +237,8 @@ function rawRequest(s, host, body) {
     ok('default なら承認ボタンを残す', init.autoRun === false, JSON.stringify(init.autoRun));
     await post(s, '/api/runsql', { sessionId: 'x', sql: 'select 1' });
     d = JSON.parse(fs.readFileSync(s.dump, 'utf8'));
-    ok('default ならモードを渡さない', d.permissionMode === null, JSON.stringify(d.permissionMode));
+    ok('default なら default を渡す', JSON.stringify(d.permissionMode) === '["default"]', JSON.stringify(d.permissionMode));
+    ok('追加ディレクトリがなければ --add-dir を付けない', d.addDir === null, JSON.stringify(d.addDir));
     s.stop(); normal.remove();
   }
 
